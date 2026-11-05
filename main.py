@@ -191,6 +191,44 @@ def save_json(
     )
 
 
+def create_json_if_missing(
+    path_id: str,
+    token: str,
+    content: Union[object, str],
+    *,
+    legacy: bool = False,
+) -> tuple[JsonDocumentOut, bool]:
+    safe_path_id = _sanitize(path_id)
+    safe_token = _sanitize(token)
+    if safe_path_id != path_id or safe_token != token:
+        raise HTTPException(status_code=400, detail="path_id/token invalid")
+    body = normalize_json_content(content)
+    target_path = _json_path(safe_path_id, safe_token, legacy=legacy)
+    root = (_legacy_storage_root() if legacy else _storage_root()).resolve()
+    try:
+        target_path.parent.resolve().relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="storage path invalid") from exc
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target_path.open("x", encoding="utf-8") as output:
+            output.write(body)
+    except FileExistsError:
+        created = False
+    else:
+        created = True
+    public_url = (
+        f"https://flowersstory.ru/keys/{safe_path_id}/{safe_token}"
+        if legacy
+        else _public_url(safe_path_id, safe_token)
+    )
+    return JsonDocumentOut(
+        path_id=safe_path_id,
+        token=safe_token,
+        public_url=public_url,
+    ), created
+
+
 def read_json(
     path_id: str,
     token: str,
@@ -487,6 +525,24 @@ async def upsert_json(path_id: str, token: str, payload: JsonDocumentIn) -> Json
     return save_json(path_id, token, payload.content)
 
 
+@app.post(
+    "/api/restore/json/{path_id}/{token}",
+    dependencies=[Depends(require_api_token)],
+)
+async def restore_json_if_missing(
+    path_id: str,
+    token: str,
+    payload: JsonDocumentIn,
+) -> dict:
+    document, created = create_json_if_missing(path_id, token, payload.content)
+    document_data = (
+        document.model_dump()
+        if hasattr(document, "model_dump")
+        else document.dict()
+    )
+    return {"created": created, **document_data}
+
+
 @app.get(
     "/api/json/{path_id}/{token}",
     response_model=JsonDocumentOut,
@@ -524,6 +580,26 @@ async def upsert_legacy_json(
     payload: JsonDocumentIn,
 ) -> JsonDocumentOut:
     return save_json(path_id, token, payload.content, legacy=True)
+
+
+@app.post(
+    "/api/restore/legacy-json/{path_id}/{token}",
+    dependencies=[Depends(require_api_token)],
+)
+async def restore_legacy_json_if_missing(
+    path_id: str,
+    token: str,
+    payload: JsonDocumentIn,
+) -> dict:
+    document, created = create_json_if_missing(
+        path_id, token, payload.content, legacy=True
+    )
+    document_data = (
+        document.model_dump()
+        if hasattr(document, "model_dump")
+        else document.dict()
+    )
+    return {"created": created, **document_data}
 
 
 @app.get(
