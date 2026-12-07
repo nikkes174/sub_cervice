@@ -17,6 +17,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
+from mihomo_converter import (
+    MihomoConversionError,
+    serialize_mihomo_yaml,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(PROJECT_ROOT / ".env")
 
@@ -629,6 +634,90 @@ async def get_legacy_json_metadata(
 )
 async def delete_legacy_json(path_id: str, token: str) -> JsonDeleteOut:
     return delete_json_file(path_id, token, legacy=True)
+
+
+async def serve_yaml(
+    path_id: str,
+    token: str,
+    request: Request,
+    device_token: str = "",
+) -> PlainTextResponse:
+    legacy_storage = request_uses_legacy_storage(request)
+
+    # Missing stored files are 404, not the expired JSON placeholder used by
+    # the legacy JSON endpoint.
+    read_json(path_id, token, legacy=legacy_storage)
+    device_check = await asyncio.to_thread(
+        check_device,
+        path_id,
+        token,
+        request,
+        device_token,
+        not legacy_storage,
+    )
+    if not device_check.get("allowed", True):
+        reason = str(device_check.get("reason") or "")
+        if reason == "subscription_removed":
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        if reason in {"subscription_disabled", "subscription_expired", "expired", "subscription_inactive"}:
+            raise HTTPException(status_code=410, detail="Subscription is no longer active")
+        raise HTTPException(status_code=403, detail="Device limit exceeded")
+
+    response_headers = {
+        "Cache-Control": "no-store",
+        "Profile-Title": _profile_title_header(),
+        "Profile-Update-Interval": "6",
+    }
+    subscription_userinfo = str(
+        device_check.get("subscription_userinfo") or ""
+    ).strip()
+    if subscription_userinfo:
+        response_headers["Subscription-Userinfo"] = subscription_userinfo
+    announcement = str(device_check.get("announce") or "").strip()
+    if announcement:
+        response_headers["Announce"] = _profile_title_header(announcement)
+
+    # Re-read after authorization so each request converts the latest JSON state.
+    content = read_json(path_id, token, legacy=legacy_storage)
+    try:
+        configs = json.loads(normalize_served_subscription(content))
+        if isinstance(configs, dict):
+            configs = [configs]
+        if not isinstance(configs, list):
+            raise MihomoConversionError("Subscription JSON must be an object or list")
+        yaml_body = serialize_mihomo_yaml(configs)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Subscription cannot be converted to Mihomo YAML") from exc
+
+    return PlainTextResponse(
+        content=yaml_body,
+        media_type="application/yaml",
+        headers=response_headers,
+    )
+
+
+def _register_yaml_routes() -> None:
+    prefix = _path_prefix()
+    paths = {
+        "/keys/{path_id}/{token}.yaml",
+        "/keys-v2/{path_id}/{token}.yaml",
+        "/keys-v2/{path_id}/{token}/{device_token}.yaml",
+        prefix + "/{path_id}/{token}.yaml",
+        prefix + "/{path_id}/{token}/{device_token}.yaml",
+        prefix + "-v2/{path_id}/{token}.yaml",
+        prefix + "-v2/{path_id}/{token}/{device_token}.yaml",
+    }
+    for path in sorted(paths, key=lambda item: item.count("{")):
+        app.add_api_route(
+            path,
+            serve_yaml,
+            methods=["GET"],
+            response_class=PlainTextResponse,
+            name=f"serve_yaml_{len(app.routes)}",
+        )
+
+
+_register_yaml_routes()
 
 
 @app.get(_path_prefix() + "/{path_id}/{token}")
