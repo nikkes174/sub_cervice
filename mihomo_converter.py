@@ -253,8 +253,9 @@ def convert_xray_to_mihomo(configs: list) -> dict:
     route_rules: list[str] = []
     tag_maps: list[dict[str, Any]] = []
     proxy_names_by_tag: list[dict[str, str]] = []
-    groups: list[dict[str, Any]] = []
+    internal_groups: list[dict[str, Any]] = []
     group_names: list[str] = []
+    public_proxy_names: list[str] = []
     auto_name = "\U0001f680 \u0410\u0432\u0442\u043e\u0432\u044b\u0431\u043e\u0440"
     select_name = "\U0001f30d \u0412\u044b\u0431\u043e\u0440 \u0441\u0435\u0440\u0432\u0435\u0440\u0430"
     used_names: set[str] = {"DIRECT", "REJECT", auto_name, select_name}
@@ -268,7 +269,6 @@ def convert_xray_to_mihomo(configs: list) -> dict:
         used_names.add(candidate)
         return candidate
 
-    main_group_names: list[str] = []
     rule_targets: dict[str, str] = {}
     conflicting_rules: set[str] = set()
 
@@ -436,10 +436,48 @@ def convert_xray_to_mihomo(configs: list) -> dict:
                          "interval": max(1, int(_duration_seconds(ping.get("interval"), 300)))}
             else:
                 group = {"name": group_name, "type": "select", "proxies": member_names}
-            groups.append(group)
+            group["hidden"] = True
+            internal_groups.append(group)
             tag_map[tag] = {"name": group_name}
-            if tag in catchall_tags:
-                main_group_names.append(group_name)
+
+        # Expose only entry-point groups for this source JSON. Balancers used
+        # exclusively through another balancer/loopback remain implementation details.
+        if catchall_tags:
+            public_tags = [str(b["tag"]) for b in balancers if str(b["tag"]) in catchall_tags]
+        elif balancers:
+            public_tags = []
+            for rule in routing.get("rules") or []:
+                if not isinstance(rule, dict) or not rule.get("balancerTag"):
+                    continue
+                rule_inbounds = rule.get("inboundTag") or []
+                if isinstance(rule_inbounds, str):
+                    rule_inbounds = [rule_inbounds]
+                if set(map(str, rule_inbounds)) & virtual_inbounds:
+                    continue
+                target_tag = str(rule["balancerTag"])
+                if target_tag in tag_group_names and target_tag not in public_tags:
+                    public_tags.append(target_tag)
+            if not public_tags:
+                referenced = {
+                    str(b.get("fallbackTag"))
+                    for b in balancers if b.get("fallbackTag")
+                }
+                public_tags = [
+                    str(b["tag"]) for b in balancers
+                    if str(b["tag"]) not in referenced
+                ]
+        else:
+            public_tags = []
+
+        if balancers:
+            for public_tag in public_tags:
+                public_name = tag_group_names.get(public_tag)
+                if public_name and public_name not in public_proxy_names:
+                    public_proxy_names.append(public_name)
+        else:
+            for public_name in local_proxy_by_tag.values():
+                if public_name not in public_proxy_names:
+                    public_proxy_names.append(public_name)
 
         # Every configured fallback must resolve, including those not reached by a selector.
         for balancer in balancers:
@@ -493,11 +531,21 @@ def convert_xray_to_mihomo(configs: list) -> dict:
     if conflicting_rules:
         route_rules = [line for line in route_rules if line.rsplit(",", 1)[0] not in conflicting_rules]
 
-    names_in_order = [p["name"] for p in proxies]
-    groups.append({"name": auto_name, "type": "url-test", "proxies": names_in_order,
-                   "url": "https://www.gstatic.com/generate_204", "interval": 300})
-    user_options = list(dict.fromkeys([auto_name, *names_in_order, *main_group_names]))
-    groups.append({"name": select_name, "type": "select", "proxies": user_options})
+    select_group = {
+        "name": select_name,
+        "type": "select",
+        "hidden": False,
+        "proxies": list(dict.fromkeys([auto_name, *public_proxy_names])),
+    }
+    auto_group = {
+        "name": auto_name,
+        "type": "url-test",
+        "hidden": True,
+        "proxies": list(dict.fromkeys(public_proxy_names)),
+        "url": "https://www.gstatic.com/generate_204",
+        "interval": 300,
+    }
+    groups = [select_group, auto_group, *internal_groups]
     route_rules.append(f"MATCH,{select_name}")
     return {
         "mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "info",

@@ -677,6 +677,13 @@ async def serve_yaml(
     if announcement:
         response_headers["Announce"] = _profile_title_header(announcement)
 
+    user_agent = request.headers.get("user-agent", "").lower()
+    if "rabbit-hole" in user_agent or "rabbithole" in user_agent:
+        response_headers.update({
+            "display-mode": "single",
+            "force-display-mode": "true",
+        })
+
     # Re-read after authorization so each request converts the latest JSON state.
     content = read_json(path_id, token, legacy=legacy_storage)
     try:
